@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createEmptyPage, loadPages, normalizePages, savePages } from './utils/storage';
+import {
+  createEmptyBoxes,
+  createEmptyPage,
+  loadPages,
+  loadTheme,
+  normalizePages,
+  savePages,
+  saveTheme,
+} from './utils/storage';
 import {
   createSyncGist,
   loadSyncConfig,
@@ -23,6 +31,23 @@ function formatAmount(val) {
   });
 }
 
+function formatLastSynced(ts, now) {
+  if (!ts) return 'Not synced yet';
+  const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
+  if (diffSec < 15) return 'Just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Date(ts).toLocaleString(undefined, {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 function formatShortDate(iso) {
   if (!iso) return '';
   const [y, m, d] = iso.split('-').map(Number);
@@ -37,6 +62,9 @@ export default function App() {
   const [initialPages] = useState(() => loadPages());
   const [pages, setPages] = useState(initialPages);
   const [activePageId, setActivePageId] = useState(initialPages[0]?.id || null);
+  const [theme, setTheme] = useState(() => loadTheme());
+  const [confirmResetPage, setConfirmResetPage] = useState(false);
+  const [nowTs, setNowTs] = useState(() => Date.now());
 
   // Page rename / delete / long-press color UI
   const [renamingPageId, setRenamingPageId] = useState(null);
@@ -84,6 +112,18 @@ export default function App() {
   useEffect(() => {
     savePages(pages);
   }, [pages]);
+
+  useEffect(() => {
+    saveTheme(theme);
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!syncModalOpen) return;
+    setNowTs(Date.now());
+    const id = setInterval(() => setNowTs(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, [syncModalOpen]);
 
   useEffect(() => {
     if (!pages.some((p) => p.id === activePageId)) {
@@ -221,8 +261,62 @@ export default function App() {
   const handleSelectPage = (id) => {
     setActivePageId(id);
     setConfirmDeletePageId(null);
+    setConfirmResetPage(false);
     setColorMenuBox(null);
     setNoteModalBoxNum(null);
+  };
+
+  const handleDuplicatePage = (page) => {
+    const copy = createEmptyPage(`${page.name} Copy`);
+    copy.startAmount = page.startAmount;
+    copy.multiplier = page.multiplier;
+    copy.targetBox = page.targetBox;
+    copy.showAmounts = page.showAmounts;
+    copy.amountView = page.amountView;
+    copy.hidePastTarget = page.hidePastTarget;
+    setPages((prev) => {
+      const idx = prev.findIndex((p) => p.id === page.id);
+      const next = [...prev];
+      next.splice(idx === -1 ? next.length : idx + 1, 0, copy);
+      return next;
+    });
+    setActivePageId(copy.id);
+    setConfirmResetPage(false);
+    setColorMenuBox(null);
+    setNoteModalBoxNum(null);
+    showSyncStatus('Page duplicated!');
+  };
+
+  const handleResetActivePage = () => {
+    if (!activePageId) return;
+    setPages((prev) =>
+      prev.map((p) => (p.id === activePageId ? { ...p, boxes: createEmptyBoxes() } : p))
+    );
+    setConfirmResetPage(false);
+    setColorMenuBox(null);
+    setNoteModalBoxNum(null);
+    showSyncStatus('Page boxes cleared.');
+  };
+
+  const handleMovePage = (pageId, dir) => {
+    setPages((prev) => {
+      const idx = prev.findIndex((p) => p.id === pageId);
+      const targetIdx = idx + dir;
+      if (idx === -1 || targetIdx < 0 || targetIdx >= prev.length) return prev;
+      // Keep pinned and unpinned groups intact
+      if (Boolean(prev[idx].pinned) !== Boolean(prev[targetIdx].pinned)) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, item);
+      return next;
+    });
+  };
+
+  const handleTogglePinPage = (pageId) => {
+    setPages((prev) => {
+      const next = prev.map((p) => (p.id === pageId ? { ...p, pinned: !p.pinned } : p));
+      return [...next].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+    });
   };
 
   const startRenamePage = (page) => {
@@ -354,6 +448,7 @@ export default function App() {
     setGistIdDraft(syncConfig?.gistId || '');
     setSyncFormError('');
     setCopiedId(false);
+    setNowTs(Date.now());
     setSyncModalOpen(true);
   };
 
@@ -497,7 +592,7 @@ export default function App() {
     if (!hasCalc) return null;
     const bet = startNum * Math.pow(multNum, b.num - 1);
     const target = bet * multNum;
-    return { bet, target };
+    return { bet, target, profit: target - bet };
   });
 
   const rawTarget = parseInt(activePage?.targetBox, 10);
@@ -507,6 +602,14 @@ export default function App() {
   const finalTarget = hasCalc ? boxAmounts[summaryBoxNum - 1]?.target : null;
   const targetReached =
     targetBoxNum !== null && Boolean(boxes[targetBoxNum - 1]?.ticked);
+
+  const nextUntickedBox =
+    boxes.find((b) => b.num <= summaryBoxNum && !b.ticked)?.num || null;
+
+  const visibleBoxes =
+    targetBoxNum !== null && activePage?.hidePastTarget
+      ? boxes.filter((b) => b.num <= targetBoxNum)
+      : boxes;
 
   const activeNoteBox =
     noteModalBoxNum !== null ? boxes.find((b) => b.num === noteModalBoxNum) : null;
@@ -536,6 +639,15 @@ export default function App() {
             <span className="logo-box red" />
           </div>
           <h1>hlo</h1>
+          <button
+            type="button"
+            className="theme-btn"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-label="Toggle theme"
+          >
+            {theme === 'dark' ? '☀' : '☾'}
+          </button>
         </div>
 
         <button type="button" className="btn-new-page" onClick={handleAddPage}>
@@ -548,18 +660,32 @@ export default function App() {
           {pages.length === 0 ? (
             <p className="sidebar-empty">No pages yet.</p>
           ) : (
-            pages.map((page) => {
+            pages.map((page, pageIdx) => {
               const isActive = page.id === activePageId;
               const isRenaming = renamingPageId === page.id;
               const isConfirmingDel = confirmDeletePageId === page.id;
               const showPageColorMenu = colorMenuPageId === page.id;
               const isPressingPage = pressingPageId === page.id;
               const doneCount = page.boxes.filter((b) => b.ticked).length;
+              const canMoveUp =
+                pageIdx > 0 && Boolean(pages[pageIdx - 1]?.pinned) === Boolean(page.pinned);
+              const canMoveDown =
+                pageIdx < pages.length - 1 &&
+                Boolean(pages[pageIdx + 1]?.pinned) === Boolean(page.pinned);
+              const pageRawTarget = parseInt(page.targetBox, 10);
+              const pageGoal =
+                Number.isFinite(pageRawTarget) && pageRawTarget >= 1 && pageRawTarget <= 25
+                  ? pageRawTarget
+                  : 25;
+              const pageTargetReached =
+                pageGoal < 25 || (Number.isFinite(pageRawTarget) && pageRawTarget === 25)
+                  ? Boolean(page.boxes[pageGoal - 1]?.ticked)
+                  : false;
 
               return (
                 <div
                   key={page.id}
-                  className={`page-item ${isActive ? 'active' : ''} ${page.color ? `page-${page.color}` : ''} ${isPressingPage ? 'pressing' : ''}`}
+                  className={`page-item ${isActive ? 'active' : ''} ${page.color ? `page-${page.color}` : ''} ${page.pinned ? 'is-pinned' : ''} ${isPressingPage ? 'pressing' : ''}`}
                   onPointerDown={(e) => startPagePress(page.id, e)}
                   onPointerUp={cancelPagePress}
                   onPointerLeave={cancelPagePress}
@@ -600,8 +726,15 @@ export default function App() {
                         onDoubleClick={() => startRenamePage(page)}
                         title="Hold to mark green/red · Double-click to rename"
                       >
-                        <span className="page-name">{page.name}</span>
-                        <span className="page-count mono">{doneCount}/25</span>
+                        <span className="page-name">
+                          {page.pinned && <span className="pin-mark" title="Pinned">•</span>}
+                          {page.name}
+                        </span>
+                        <span
+                          className={`page-count mono ${pageTargetReached ? 'reached' : ''}`}
+                        >
+                          {doneCount}/{pageGoal}
+                        </span>
                       </button>
 
                       {isConfirmingDel ? (
@@ -623,6 +756,35 @@ export default function App() {
                         </div>
                       ) : (
                         <div className="page-acts">
+                          <button
+                            type="button"
+                            className={`mini-act ${page.pinned ? 'pinned' : ''}`}
+                            onClick={() => handleTogglePinPage(page.id)}
+                            title={page.pinned ? 'Unpin page' : 'Pin page to top'}
+                            aria-label={page.pinned ? `Unpin ${page.name}` : `Pin ${page.name}`}
+                          >
+                            {page.pinned ? '★' : '☆'}
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-act"
+                            onClick={() => handleMovePage(page.id, -1)}
+                            disabled={!canMoveUp}
+                            title="Move up"
+                            aria-label={`Move ${page.name} up`}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-act"
+                            onClick={() => handleMovePage(page.id, 1)}
+                            disabled={!canMoveDown}
+                            title="Move down"
+                            aria-label={`Move ${page.name} down`}
+                          >
+                            ↓
+                          </button>
                           <button
                             type="button"
                             className="mini-act"
@@ -751,18 +913,56 @@ export default function App() {
             <header className="top-bar">
               <div className="title-wrap">
                 <h2>{activePage.name}</h2>
-                <button
-                  type="button"
-                  className="btn-text"
-                  onClick={() => startRenamePage(activePage)}
-                >
-                  Rename
-                </button>
+                <div className="header-actions">
+                  <button
+                    type="button"
+                    className="btn-text"
+                    onClick={() => startRenamePage(activePage)}
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-text"
+                    onClick={() => handleDuplicatePage(activePage)}
+                    title="Copy amount, multiplier, and target into a new blank page"
+                  >
+                    Duplicate
+                  </button>
+                  {confirmResetPage ? (
+                    <span className="reset-confirm">
+                      Reset?
+                      <button
+                        type="button"
+                        className="btn-text danger"
+                        onClick={handleResetActivePage}
+                      >
+                        Yes
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-text"
+                        onClick={() => setConfirmResetPage(false)}
+                      >
+                        No
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-text"
+                      onClick={() => setConfirmResetPage(true)}
+                      title="Clear ticks, colors, and notes on this page"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="stats-bar">
-                <span className="stat-chip mono">
-                  ✓ <b>{tickedCount}</b>/25
+                <span className={`stat-chip mono ${targetReached ? 'reached' : ''}`}>
+                  ✓ <b>{tickedCount}</b>/{summaryBoxNum}
                 </span>
                 <span className="stat-chip green mono">{greenCount}</span>
                 <span className="stat-chip yellow mono">{yellowCount}</span>
@@ -844,6 +1044,34 @@ export default function App() {
                 {activePage.showAmounts ? 'Hide Amounts' : 'Show Amounts'}
               </button>
 
+              {activePage.showAmounts && (
+                <button
+                  type="button"
+                  className={`toggle-amt-btn ${activePage.amountView === 'profit' ? 'active-profit' : ''}`}
+                  onClick={() =>
+                    updateActivePage({
+                      amountView: activePage.amountView === 'profit' ? 'target' : 'profit',
+                    })
+                  }
+                  aria-pressed={activePage.amountView === 'profit'}
+                  title="Switch between total target amount and profit-only per box"
+                >
+                  {activePage.amountView === 'profit' ? 'Show Target' : 'Profit Only'}
+                </button>
+              )}
+
+              {targetBoxNum !== null && targetBoxNum < 25 && (
+                <button
+                  type="button"
+                  className={`toggle-amt-btn ${activePage.hidePastTarget ? 'active-target' : ''}`}
+                  onClick={() => updateActivePage({ hidePastTarget: !activePage.hidePastTarget })}
+                  aria-pressed={activePage.hidePastTarget}
+                  title="Show or hide boxes after your target box"
+                >
+                  {activePage.hidePastTarget ? 'Show All 25' : `Hide After ${targetBoxNum}`}
+                </button>
+              )}
+
               {(hasCalc || targetBoxNum !== null) && (
                 <div className={`mult-summary ${targetReached ? 'reached' : ''}`}>
                   <span>
@@ -867,29 +1095,31 @@ export default function App() {
             </p>
 
             <div className="boxes-grid">
-              {boxes.map((box, idx) => {
+              {visibleBoxes.map((box) => {
                 const hasNote = Boolean(box.note && box.note.trim());
                 const showColorMenu = colorMenuBox === box.num;
                 const isPressing = pressingBox === box.num;
-                const amt = boxAmounts[idx];
+                const amt = boxAmounts[box.num - 1];
                 const isTarget = targetBoxNum === box.num;
                 const isPastTarget = targetBoxNum !== null && box.num > targetBoxNum;
+                const isNext = nextUntickedBox === box.num;
 
                 return (
                   <div
                     key={box.num}
-                    className={`box-card ${box.color ? `color-${box.color}` : ''} ${box.ticked ? 'ticked' : ''} ${isTarget ? 'is-target' : ''} ${isPastTarget ? 'past-target' : ''} ${isPressing ? 'pressing' : ''}`}
+                    className={`box-card ${box.color ? `color-${box.color}` : ''} ${box.ticked ? 'ticked' : ''} ${isTarget ? 'is-target' : ''} ${isNext ? 'is-next' : ''} ${isPastTarget ? 'past-target' : ''} ${isPressing ? 'pressing' : ''}`}
                     onPointerDown={(e) => startPress(box.num, e)}
                     onPointerUp={cancelPress}
                     onPointerLeave={cancelPress}
                     onPointerCancel={cancelPress}
                     onContextMenu={(e) => e.preventDefault()}
                   >
-                    {/* Top Row: Number, Target badge & Tick */}
+                    {/* Top Row: Number, badges & Tick */}
                     <div className="box-top">
                       <div className="box-num-wrap">
                         <span className="box-num mono">{box.num}</span>
                         {isTarget && <span className="target-badge">TARGET</span>}
+                        {!isTarget && isNext && <span className="next-badge">NEXT</span>}
                       </div>
 
                       <button
@@ -916,7 +1146,7 @@ export default function App() {
                       }}
                       title={
                         amt
-                          ? `Stake: ${formatAmount(amt.bet)} → Target: ${formatAmount(amt.target)}`
+                          ? `Stake: ${formatAmount(amt.bet)} · Profit: ${amt.profit >= 0 ? '+' : ''}${formatAmount(amt.profit)} · Target: ${formatAmount(amt.target)}`
                           : hasNote
                             ? 'Click to view/edit note · Long-press for color'
                             : 'Long-press for color'
@@ -924,8 +1154,22 @@ export default function App() {
                     >
                       {amt && activePage.showAmounts && (
                         <div className="box-amount mono">
-                          <span className="amt-target">{formatAmount(amt.target)}</span>
-                          <span className="amt-bet">from {formatAmount(amt.bet)}</span>
+                          {activePage.amountView === 'profit' ? (
+                            <>
+                              <span
+                                className={`amt-target ${amt.profit >= 0 ? 'amt-profit' : 'amt-loss'}`}
+                              >
+                                {amt.profit >= 0 ? '+' : ''}
+                                {formatAmount(amt.profit)}
+                              </span>
+                              <span className="amt-bet">target {formatAmount(amt.target)}</span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="amt-target">{formatAmount(amt.target)}</span>
+                              <span className="amt-bet">from {formatAmount(amt.bet)}</span>
+                            </>
+                          )}
                         </div>
                       )}
                       {hasNote ? (
@@ -1162,10 +1406,18 @@ export default function App() {
               </label>
 
               {syncConfig?.gistId && (
-                <p className="sync-connected-note">
-                  To link your phone or other PC, paste the same <strong>Token</strong> and{' '}
-                  <strong>Sync Code</strong> there.
-                </p>
+                <div className="sync-connected-box">
+                  <p className="sync-connected-note">
+                    Last synced:{' '}
+                    <strong className="mono">
+                      {formatLastSynced(syncConfig.lastRemoteUpdatedAt, nowTs)}
+                    </strong>
+                  </p>
+                  <p className="sync-help" style={{ fontSize: '0.75rem' }}>
+                    To link your phone or other PC, paste the same <strong>Token</strong> and{' '}
+                    <strong>Sync Code</strong> there.
+                  </p>
+                </div>
               )}
 
               {syncFormError && <p className="sync-error">{syncFormError}</p>}

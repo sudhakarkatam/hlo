@@ -15,10 +15,13 @@ export function createEmptyPage(name = 'Page 1') {
     id: `page_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     name,
     color: null, // null | 'green' | 'red'
+    pinned: false,
     startAmount: '',
     multiplier: '',
     targetBox: '',
     showAmounts: true,
+    amountView: 'target', // 'target' | 'profit'
+    hidePastTarget: false,
     boxes: createEmptyBoxes(),
     createdAt: Date.now(),
   };
@@ -59,6 +62,7 @@ export function normalizePages(parsed) {
     id: p?.id || `page_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     name: String(p?.name || 'Page'),
     color: ['green', 'red'].includes(p?.color) ? p.color : null,
+    pinned: Boolean(p?.pinned),
     startAmount:
       p?.startAmount !== undefined && p?.startAmount !== null ? String(p.startAmount) : '',
     multiplier:
@@ -66,6 +70,8 @@ export function normalizePages(parsed) {
     targetBox:
       p?.targetBox !== undefined && p?.targetBox !== null ? String(p.targetBox) : '',
     showAmounts: p?.showAmounts !== undefined ? Boolean(p.showAmounts) : true,
+    amountView: p?.amountView === 'profit' ? 'profit' : 'target',
+    hidePastTarget: Boolean(p?.hidePastTarget),
     boxes: normalizeBoxes(p?.boxes),
     createdAt: Number(p?.createdAt) || Date.now(),
   }));
@@ -82,6 +88,24 @@ export function loadPages() {
     // Fallback to clean empty page
   }
   return [createEmptyPage('Page 1')];
+}
+
+const THEME_KEY = 'stepgrid_theme_v1';
+
+export function loadTheme() {
+  try {
+    return localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+export function saveTheme(theme) {
+  try {
+    localStorage.setItem(THEME_KEY, theme === 'light' ? 'light' : 'dark');
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function savePages(pages) {
