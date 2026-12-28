@@ -53,24 +53,30 @@ function normalizeBoxes(boxes) {
   });
 }
 
+export function normalizePages(parsed) {
+  if (!Array.isArray(parsed)) return null;
+  return parsed.map((p) => ({
+    id: p?.id || `page_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    name: String(p?.name || 'Page'),
+    color: ['green', 'red'].includes(p?.color) ? p.color : null,
+    startAmount:
+      p?.startAmount !== undefined && p?.startAmount !== null ? String(p.startAmount) : '',
+    multiplier:
+      p?.multiplier !== undefined && p?.multiplier !== null ? String(p.multiplier) : '',
+    targetBox:
+      p?.targetBox !== undefined && p?.targetBox !== null ? String(p.targetBox) : '',
+    showAmounts: p?.showAmounts !== undefined ? Boolean(p.showAmounts) : true,
+    boxes: normalizeBoxes(p?.boxes),
+    createdAt: Number(p?.createdAt) || Date.now(),
+  }));
+}
+
 export function loadPages() {
   try {
     const raw = localStorage.getItem(PAGES_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed.map((p) => ({
-          id: p.id || `page_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          name: String(p.name || 'Page'),
-          color: ['green', 'red'].includes(p.color) ? p.color : null,
-          startAmount: p.startAmount !== undefined && p.startAmount !== null ? String(p.startAmount) : '',
-          multiplier: p.multiplier !== undefined && p.multiplier !== null ? String(p.multiplier) : '',
-          targetBox: p.targetBox !== undefined && p.targetBox !== null ? String(p.targetBox) : '',
-          showAmounts: p.showAmounts !== undefined ? Boolean(p.showAmounts) : true,
-          boxes: normalizeBoxes(p.boxes),
-          createdAt: Number(p.createdAt) || Date.now(),
-        }));
-      }
+      const normalized = normalizePages(JSON.parse(raw));
+      if (normalized) return normalized;
     }
   } catch {
     // Fallback to clean empty page

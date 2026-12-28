@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
-import { createEmptyPage, loadPages, savePages } from './utils/storage';
-import { todayISO } from './utils/format';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createEmptyPage, loadPages, normalizePages, savePages } from './utils/storage';
+import {
+  createSyncGist,
+  loadSyncConfig,
+  pullSyncGist,
+  pushSyncGist,
+  saveSyncConfig,
+} from './utils/gistSync';
+import { downloadFile, todayISO } from './utils/format';
 
 const LONG_PRESS_MS = 420;
 const QUICK_MULTS = ['1.3', '1.5', '2'];
@@ -53,6 +60,27 @@ export default function App() {
   const [noteColorDraft, setNoteColorDraft] = useState(null);
   const noteInputRef = useRef(null);
 
+  // Sync (JSON Export / Import + GitHub Gist Auto-Sync)
+  const importInputRef = useRef(null);
+  const [syncMsg, setSyncMsg] = useState(null); // { text, isError }
+  const syncTimerRef = useRef(null);
+
+  const [syncConfig, setSyncConfig] = useState(() => loadSyncConfig());
+  const [syncState, setSyncState] = useState(() => (loadSyncConfig() ? 'idle' : 'off')); // off | idle | syncing | synced | error
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [tokenDraft, setTokenDraft] = useState('');
+  const [gistIdDraft, setGistIdDraft] = useState('');
+  const [syncFormError, setSyncFormError] = useState('');
+  const [syncConnecting, setSyncConnecting] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+
+  const pushTimerRef = useRef(null);
+  const skipNextPushRef = useRef(false);
+  const isFirstRenderRef = useRef(true);
+  const lastRemoteTsRef = useRef(syncConfig?.lastRemoteUpdatedAt || 0);
+  const pagesRef = useRef(pages);
+  pagesRef.current = pages;
+
   useEffect(() => {
     savePages(pages);
   }, [pages]);
@@ -69,6 +97,7 @@ export default function App() {
         setColorMenuBox(null);
         setColorMenuPageId(null);
         setNoteModalBoxNum(null);
+        setSyncModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -79,8 +108,82 @@ export default function App() {
     return () => {
       if (pressTimerRef.current) clearTimeout(pressTimerRef.current);
       if (pagePressTimerRef.current) clearTimeout(pagePressTimerRef.current);
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
     };
   }, []);
+
+  const pullFromCloud = useCallback(async (cfg, silent = true) => {
+    if (!cfg?.token || !cfg?.gistId) return;
+    setSyncState('syncing');
+    try {
+      const remote = await pullSyncGist(cfg.token, cfg.gistId);
+      const normalized = normalizePages(remote.pages);
+      if (normalized && remote.updatedAt > lastRemoteTsRef.current) {
+        lastRemoteTsRef.current = remote.updatedAt;
+        const nextCfg = { ...cfg, lastRemoteUpdatedAt: remote.updatedAt };
+        setSyncConfig(nextCfg);
+        saveSyncConfig(nextCfg);
+        skipNextPushRef.current = true;
+        setPages(normalized);
+        setActivePageId((curr) =>
+          normalized.some((p) => p.id === curr) ? curr : normalized[0]?.id || null
+        );
+      }
+      setSyncState('synced');
+      if (!silent) showSyncStatus('Synced from cloud!');
+    } catch (err) {
+      setSyncState('error');
+      if (!silent) showSyncStatus(err.message || 'Sync error.', true);
+    }
+  }, []);
+
+  // Auto-pull on load & whenever returning to this tab
+  useEffect(() => {
+    if (!syncConfig?.token || !syncConfig?.gistId) return;
+    pullFromCloud(syncConfig, true);
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        pullFromCloud(syncConfig, true);
+      }
+    };
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [syncConfig?.token, syncConfig?.gistId, pullFromCloud]);
+
+  // Auto-push (debounced) whenever pages change
+  useEffect(() => {
+    if (isFirstRenderRef.current) {
+      isFirstRenderRef.current = false;
+      return;
+    }
+    if (skipNextPushRef.current) {
+      skipNextPushRef.current = false;
+      return;
+    }
+    if (!syncConfig?.token || !syncConfig?.gistId) return;
+
+    if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+    setSyncState('syncing');
+    pushTimerRef.current = setTimeout(async () => {
+      try {
+        const ts = Date.now();
+        await pushSyncGist(syncConfig.token, syncConfig.gistId, pagesRef.current, ts);
+        lastRemoteTsRef.current = ts;
+        const nextCfg = { ...syncConfig, lastRemoteUpdatedAt: ts };
+        setSyncConfig(nextCfg);
+        saveSyncConfig(nextCfg);
+        setSyncState('synced');
+      } catch {
+        setSyncState('error');
+      }
+    }, 1000);
+  }, [pages, syncConfig?.token, syncConfig?.gistId]);
 
   const activePage = pages.find((p) => p.id === activePageId) || null;
   const boxes = activePage ? activePage.boxes : [];
@@ -244,6 +347,133 @@ export default function App() {
     if (noteModalBoxNum === null) return;
     updateBox(noteModalBoxNum, { note: '', date: '' });
     setNoteModalBoxNum(null);
+  };
+
+  const openSyncModal = () => {
+    setTokenDraft(syncConfig?.token || '');
+    setGistIdDraft(syncConfig?.gistId || '');
+    setSyncFormError('');
+    setCopiedId(false);
+    setSyncModalOpen(true);
+  };
+
+  const handleConnectSync = async (e) => {
+    e.preventDefault();
+    const token = tokenDraft.trim();
+    const gistId = gistIdDraft.trim();
+    if (!token) {
+      setSyncFormError('Paste your GitHub token (with gist permission).');
+      return;
+    }
+
+    setSyncFormError('');
+    setSyncConnecting(true);
+    try {
+      if (gistId) {
+        // Pull existing remote data first so connecting a new device never overwrites it
+        const remote = await pullSyncGist(token, gistId);
+        const normalized = normalizePages(remote.pages);
+        if (!normalized) throw new Error('Invalid data in this Gist.');
+        const nextCfg = { token, gistId, lastRemoteUpdatedAt: remote.updatedAt };
+        lastRemoteTsRef.current = remote.updatedAt;
+        setSyncConfig(nextCfg);
+        saveSyncConfig(nextCfg);
+        skipNextPushRef.current = true;
+        setPages(normalized);
+        setActivePageId(normalized[0]?.id || null);
+        setSyncState('synced');
+        showSyncStatus('Connected & synced!');
+      } else {
+        // Create a brand new private Gist with current pages
+        const created = await createSyncGist(token, pagesRef.current);
+        const nextCfg = {
+          token,
+          gistId: created.gistId,
+          lastRemoteUpdatedAt: created.updatedAt,
+        };
+        lastRemoteTsRef.current = created.updatedAt;
+        setSyncConfig(nextCfg);
+        saveSyncConfig(nextCfg);
+        setGistIdDraft(created.gistId);
+        setSyncState('synced');
+        showSyncStatus('Private sync created!');
+      }
+    } catch (err) {
+      setSyncFormError(err.message || 'Could not connect.');
+      setSyncState('error');
+    } finally {
+      setSyncConnecting(false);
+    }
+  };
+
+  const handleDisconnectSync = () => {
+    if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+    setSyncConfig(null);
+    saveSyncConfig(null);
+    setSyncState('off');
+    setTokenDraft('');
+    setGistIdDraft('');
+    setSyncFormError('');
+    setSyncModalOpen(false);
+    showSyncStatus('Auto-sync turned off.');
+  };
+
+  const handleCopyGistId = async () => {
+    const id = syncConfig?.gistId || gistIdDraft;
+    if (!id) return;
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(true);
+      setTimeout(() => setCopiedId(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const showSyncStatus = (text, isError = false) => {
+    setSyncMsg({ text, isError });
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(() => setSyncMsg(null), 2800);
+  };
+
+  const handleExport = () => {
+    const payload = {
+      app: 'StepGrid',
+      exportedAt: new Date().toISOString(),
+      pages,
+    };
+    downloadFile(
+      `stepgrid-backup-${todayISO()}.json`,
+      JSON.stringify(payload, null, 2),
+      'application/json'
+    );
+    showSyncStatus('Backup exported!');
+  };
+
+  const handleImportFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        const rawPages = Array.isArray(parsed) ? parsed : parsed?.pages;
+        const normalized = normalizePages(rawPages);
+        if (!normalized || normalized.length === 0) {
+          throw new Error('Invalid backup');
+        }
+        setPages(normalized);
+        setActivePageId(normalized[0].id);
+        setColorMenuBox(null);
+        setColorMenuPageId(null);
+        setNoteModalBoxNum(null);
+        showSyncStatus(`Imported ${normalized.length} page${normalized.length === 1 ? '' : 's'}!`);
+      } catch {
+        showSyncStatus('Invalid backup file.', true);
+      }
+    };
+    reader.readAsText(file);
   };
 
   // Summary counts for active page
@@ -456,6 +686,55 @@ export default function App() {
             })
           )}
         </nav>
+
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`auto-sync-btn status-${syncState}`}
+            onClick={openSyncModal}
+            title="Auto-sync pages across devices using a private GitHub Gist"
+          >
+            <span className="sync-dot" />
+            <span>
+              {syncState === 'syncing'
+                ? 'Syncing...'
+                : syncState === 'synced'
+                  ? 'Auto-Synced'
+                  : syncState === 'error'
+                    ? 'Sync Error'
+                    : 'Set Up Auto-Sync'}
+            </span>
+          </button>
+
+          <div className="sync-row">
+            <button
+              type="button"
+              className="sync-btn"
+              onClick={handleExport}
+              title="Download backup JSON to move data to another device"
+            >
+              Export
+            </button>
+            <button
+              type="button"
+              className="sync-btn"
+              onClick={() => importInputRef.current?.click()}
+              title="Load a previously exported JSON backup"
+            >
+              Import
+            </button>
+          </div>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,application/json"
+            hidden
+            onChange={handleImportFile}
+          />
+          {syncMsg && (
+            <p className={`sync-msg ${syncMsg.isError ? 'error' : ''}`}>{syncMsg.text}</p>
+          )}
+        </div>
       </aside>
 
       {/* Right Side — 25 Boxes (1 to 25) */}
@@ -807,6 +1086,115 @@ export default function App() {
                 </button>
                 <button type="submit" className="btn-primary">
                   Save
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Auto-Sync Setup Modal */}
+      {syncModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="syncModalTitle"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSyncModalOpen(false);
+          }}
+        >
+          <form className="modal" onSubmit={handleConnectSync}>
+            <div className="modal-header">
+              <h3 id="syncModalTitle">Auto-Sync (Private GitHub Gist)</h3>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setSyncModalOpen(false)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <p className="sync-help">
+                Changes auto-save online and auto-load whenever you open StepGrid on another device.
+                Your token stays only on this device.
+              </p>
+
+              <label className="field">
+                <span>
+                  GitHub Token (<code>gist</code> scope){' '}
+                  <a
+                    href="https://github.com/settings/tokens/new?description=StepGrid+Sync&scopes=gist"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="sync-link"
+                  >
+                    Create token →
+                  </a>
+                </span>
+                <input
+                  type="password"
+                  value={tokenDraft}
+                  onChange={(e) => setTokenDraft(e.target.value)}
+                  placeholder="ghp_..."
+                  autoComplete="off"
+                />
+              </label>
+
+              <label className="field">
+                <span>Sync Code (Gist ID) — leave blank on your first device</span>
+                <div className="sync-id-row">
+                  <input
+                    type="text"
+                    value={gistIdDraft}
+                    onChange={(e) => setGistIdDraft(e.target.value)}
+                    placeholder="Auto-created if empty"
+                  />
+                  {(syncConfig?.gistId || gistIdDraft) && (
+                    <button type="button" className="btn-ghost btn-copy" onClick={handleCopyGistId}>
+                      {copiedId ? 'Copied' : 'Copy'}
+                    </button>
+                  )}
+                </div>
+              </label>
+
+              {syncConfig?.gistId && (
+                <p className="sync-connected-note">
+                  To link your phone or other PC, paste the same <strong>Token</strong> and{' '}
+                  <strong>Sync Code</strong> there.
+                </p>
+              )}
+
+              {syncFormError && <p className="sync-error">{syncFormError}</p>}
+            </div>
+
+            <div className="modal-footer">
+              {syncConfig ? (
+                <button type="button" className="btn-delete" onClick={handleDisconnectSync}>
+                  Disconnect
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="modal-actions">
+                {syncConfig && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => pullFromCloud(syncConfig, false)}
+                  >
+                    Sync Now
+                  </button>
+                )}
+                <button type="submit" className="btn-primary" disabled={syncConnecting}>
+                  {syncConnecting
+                    ? 'Connecting...'
+                    : syncConfig
+                      ? 'Save'
+                      : 'Connect & Sync'}
                 </button>
               </div>
             </div>
